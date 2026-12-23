@@ -44,8 +44,27 @@ def init_firestore():
     return firestore.client()
 
 
-def get_year_doc(db, year):
-    return db.collection("soogeum").document(str(year))
+# 현재 장부 문서. 이름만 "2026"이고, 해가 바뀌어도 수금대장 앱은 같은 문서를 계속 씁니다.
+# (지난해 장부는 앱이 archive_연도 문서로 따로 보관합니다. 연도별 문서를 새로 만들지 않습니다)
+LIVE_DOC = os.environ.get("LEDGER_DOC") or "2026"
+ARCHIVE_PREFIX = "archive_" if LIVE_DOC == "2026" else f"tar_{LIVE_DOC}_"
+
+
+def get_year_doc(db, year=None):
+    return db.collection("soogeum").document(LIVE_DOC)
+
+
+def load_archived_order_nos(db, this_year):
+    """보관된 지난 장부의 주문번호. 새해에 지난해 정산분이 다시 들어가지 않게 함께 확인합니다."""
+    nos = set()
+    for y in (this_year - 2, this_year - 1, this_year):
+        snap = db.collection("soogeum").document(f"{ARCHIVE_PREFIX}{y}").get()
+        if not snap.exists:
+            continue
+        for it in json.loads(snap.to_dict().get("misugeum", "[]")):
+            if isinstance(it, dict) and it.get("naverOrderNo"):
+                nos.add(str(it.get("naverOrderNo")))
+    return nos
 
 
 def load_existing_order_nos(doc_ref):
@@ -60,12 +79,21 @@ def load_existing_order_nos(doc_ref):
 
 def push_new_entries(doc_ref, misugeum, new_entries):
     if not new_entries:
-        return
+        return 0
+    # 수집하는 동안 앱에서 장부가 바뀌었을 수 있으니, 쓰기 직전에 다시 읽어 그 위에 덧붙입니다.
+    snap = doc_ref.get()
+    if snap.exists:
+        misugeum = json.loads(snap.to_dict().get("misugeum", "[]"))
+        have = {str(it.get("naverOrderNo")) for it in misugeum if isinstance(it, dict) and it.get("naverOrderNo")}
+        new_entries = [e for e in new_entries if str(e.get("naverOrderNo")) not in have]
+        if not new_entries:
+            return 0
     combined = new_entries + misugeum  # 최신 항목을 앞에 (unshift와 동일한 순서)
     doc_ref.set({
         "misugeum": json.dumps(combined, ensure_ascii=False),
         "updatedAt": datetime.datetime.utcnow().isoformat(),
     }, merge=True)
+    return len(new_entries)
 
 
 def update_settle_meta(db, platform, latest_date_str):
@@ -82,8 +110,14 @@ def update_settle_meta(db, platform, latest_date_str):
     ref.set({"data": json.dumps(meta, ensure_ascii=False), "updatedAt": datetime.datetime.utcnow().isoformat()})
 
 
+_id_seq = 0
+
+
 def make_id():
-    return int(time.time() * 1000) + (os.getpid() % 1000)
+    # 한 번 실행에서 만든 항목끼리 번호가 겹치지 않게 순번을 더합니다.
+    global _id_seq
+    _id_seq += 1
+    return int(time.time() * 1000) + (os.getpid() % 1000) + _id_seq
 
 
 # ---------- 네이버 ----------
@@ -243,6 +277,7 @@ def fetch_coupang_entries(existing_order_nos):
             "splits": [],
             "naverOrderNo": order_no,
             "id": make_id(),
+            "y": int(y),  # 정산일의 연도(앱이 연도별로 구분해 집계)
         })
     return new_entries, latest_date
 
@@ -253,6 +288,7 @@ def main():
     doc_ref = get_year_doc(db, year)
 
     existing_order_nos, misugeum = load_existing_order_nos(doc_ref)
+    existing_order_nos |= load_archived_order_nos(db, year)
     print(f"기존 등록된 주문번호 수: {len(existing_order_nos)}")
 
     print("\n===== 쿠팡 정산 수집 =====")
