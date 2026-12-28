@@ -398,6 +398,17 @@ let LEDGER_YEAR=BASE_YEAR;
 const _COL=_db.collection('soogeum');
 const _DOC=_COL.doc(_DOCID);
 let _lastUpdatedAt=null,_saving=false,_again=false,_cloudReady=false,_unsub=null;
+/* 트랜잭션 저장은 리스너 화면에 바로 반영되지 않고 서버를 거쳐 스냅샷으로 되돌아온다(응답과 스냅샷 중 어느 쪽이 먼저 올지 모른다).
+   리스너가 걸린 문서는 get({source:'server'})도 리스너가 마지막으로 받은 내용을 돌려주므로, 서버 내용이 꼭 필요한 곳은 트랜잭션으로 읽는다(_fresh).
+   _ownTs  : 이 기기가 마지막으로 저장을 시도한 updatedAt
+   _old    : 서버에서 더 새 내용을 확인해 이미 지나간 updatedAt들. 이 시각의 스냅샷은 늦게 와도 화면·_lastUpdatedAt을 뒤로 돌리지 못한다
+   _seq    : 스냅샷이 _lastUpdatedAt을 옮길 때마다 올라간다(서버를 읽는 사이 스냅샷이 끼어들었는지 확인)
+   _forcing: 지금 진행 중인 저장이 복원·파일 덮어쓰기인지 */
+let _ownTs=null,_old=[],_seq=0,_forcing=false;
+function _drop(u){if(u&&_old.indexOf(u)<0){_old.push(u);if(_old.length>30)_old.shift();}}
+/* 서버에서 확실히 읽은(트랜잭션) 시각으로 옮긴다 */
+function _setAt(u){if(u!==_lastUpdatedAt){_drop(_lastUpdatedAt);_lastUpdatedAt=u;}const i=_old.indexOf(u);if(i>=0)_old.splice(i,1);}
+async function _fresh(){const s=await _db.runTransaction(tx=>tx.get(_DOC));return s.exists?s.data():null;}
 function _nowMs(){return Date.now();}
 function _kstNow(){const d=new Date(_nowMs()+9*3600*1000);return{y:d.getUTCFullYear(),m:d.getUTCMonth()+1,d:d.getUTCDate()};}
 const _kst=()=>new Date(_nowMs()+9*3600*1000).toISOString().slice(0,10).replace(/-/g,'');
@@ -410,64 +421,136 @@ function itemYear(it,ly){const y=Number(it&&it.y);return(y>=2000&&y<=2200)?y:ly;
 /* 새해 전환 때 남길 항목(미완료·분할 잔여, 다음 해 날짜 항목)과 보관만 할 항목(완료)을 나눈다 */
 function splitForRollover(items,from){const keep=[],keptIdx=[];let arch=0;(items||[]).forEach((it,i)=>{if(!it||typeof it!=='object'){arch++;return;}const y=itemYear(it,from);if(!it.done||y>from){keep.push(Object.assign({},it,{y:y}));keptIdx.push(i);}else arch++;});return{keep,keptIdx,arch};}
 function _parseDoc(d){return{misugeum:autoSplitCompany(JSON.parse(d.misugeum||'[]')),jigeum:autoSplitCompany(JSON.parse(d.jigeum||'[]')),ledgerYear:_ly(d)};}
+/* 백업 문서 이름: 날짜 8자리 = 하루 백업, 날짜_r시분초밀리초 = 복원·파일 덮어쓰기 직전 보관본 */
+const _bkRe=/^\d{8}(_r\d{9})?$/;
+function _preId(){const s=new Date(_nowMs()+9*3600*1000).toISOString().replace(/\D/g,'');return _bkPrefix+s.slice(0,8)+'_r'+s.slice(8,17);}
 async function _bkDocs(){
   const fp=firebase.firestore.FieldPath.documentId();
   const q=await _COL.where(fp,'>=',_bkPrefix).where(fp,'<',_bkPrefix+'\uf8ff').get();
-  return q.docs.filter(d=>/^\d{8}$/.test(d.id.slice(_bkPrefix.length)));
+  return q.docs.filter(d=>_bkRe.test(d.id.slice(_bkPrefix.length)));
 }
-async function _dailyBackup(c){
+async function _dailyBackup(){
   try{
     const id=_bkPrefix+_kst(); const ref=_COL.doc(id);
     const ex=await ref.get(); if(ex.exists) return;
+    /* 백업할 내용은 서버에서 확실히 읽은 것을 쓴다 */
+    const c=await _fresh(); if(!c) return;
     await ref.set({misugeum:c.misugeum||'[]',jigeum:c.jigeum||'[]',savedAt:new Date().toISOString(),src:c.updatedAt||'',ledgerYear:_ly(c)});
-    const ids=(await _bkDocs()).map(d=>d.id).sort();
-    const old=ids.slice(0,Math.max(0,ids.length-14));
-    for(const o of old) await _COL.doc(o).delete();
+    /* 하루 백업만 세어 14개를 남긴다. 복원 직전 보관본은 이 14개에 넣지 않고, 남은 가장 오래된 하루 백업보다 앞선 날짜이면서 14일이 지난 것만 같이 지운다 */
+    const ids=(await _bkDocs()).map(d=>d.id.slice(_bkPrefix.length)).sort();
+    const days=ids.filter(x=>x.length===8);
+    const old=days.slice(0,Math.max(0,days.length-14));
+    const cut=days[old.length], lim=new Date(_nowMs()+9*3600*1000-14*86400000).toISOString().slice(0,10).replace(/-/g,'');
+    for(const o of old.concat(ids.filter(x=>x.length>8&&x.slice(0,8)<cut&&x.slice(0,8)<lim))) await _COL.doc(_bkPrefix+o).delete();
   }catch(e){console.error('자동백업 실패:',e);}
 }
 window.listBackups=async function(){
-  return (await _bkDocs()).map(d=>{const x=d.data();return{id:d.id,date:d.id.slice(_bkPrefix.length),ledgerYear:_ly(x),mis:JSON.parse(x.misugeum||'[]'),jig:JSON.parse(x.jigeum||'[]')};}).sort((a,b)=>b.date.localeCompare(a.date));
+  /* pre: 복원 직전 보관본이면 보관한 시각(시:분), 하루 백업이면 빈 값 */
+  return (await _bkDocs()).map(d=>{const x=d.data(),k=d.id.slice(_bkPrefix.length);return{id:d.id,date:k.slice(0,8),pre:k.length>8?k.slice(10,12)+':'+k.slice(12,14):'',ledgerYear:_ly(x),mis:JSON.parse(x.misugeum||'[]'),jig:JSON.parse(x.jigeum||'[]')};}).sort((a,b)=>b.id.localeCompare(a.id));
 };
 async function _doSave(){
   /* 클라우드 장부를 한 번도 못 읽은 상태에서는 절대 저장하지 않는다(빈 화면·옛 사본이 장부를 덮어쓰는 것 방지) */
   if(!_cloudReady) throw new Error('cloud-not-ready');
-  const snap=await _DOC.get({source:'server'});
-  if(snap.exists){
-    const c=snap.data();
-    if(!window._force && (c.updatedAt||null)!==_lastUpdatedAt){
+  /* 저장할 내용과 그 내용이 바탕으로 삼은 서버 시각(base)을 같은 순간에 잡아 둔다.
+     기다리는 동안 스냅샷이 화면과 _lastUpdatedAt을 바꿔도, 사용자가 보지 못한 수정을 덮어쓰지 않는다.
+     복원 표시(_force)는 여기서 내려놓는다 → 이 저장 중에 또 복원을 누르면 다음 저장도 복원으로(직전 보관을 거쳐) 처리된다 */
+  const force=!!window._force, base=_lastUpdatedAt, q=_seq;
+  window._force=false; _forcing=force;
+  const mis=JSON.stringify(data.misugeum), jig=JSON.stringify(data.jigeum), nn=data.misugeum.length+data.jigeum.length;
+  await _dailyBackup();
+  const ts=new Date().toISOString(), pre=_COL.doc(_preId());
+  _ownTs=ts;
+  let asked=false, seen=null, r;
+  for(;;){
+    /* 비교와 쓰기를 한 트랜잭션으로 묶는다. 남이 먼저 고쳤는지는 이 안에서 서버를 읽은 결과로만 판단한다.
+       이 함수는 다시 실행될 수 있으므로 화면·확인창은 건드리지 않고 결과만 돌려준다(0=남이 먼저 고침, 1=저장됨, 그 밖=대량 감소 확인 필요) */
+    r=await _db.runTransaction(async tx=>{
+      const s=await tx.get(_DOC); let u=null;
+      if(s.exists){
+        const c=s.data(); u=c.updatedAt||null;
+        /* 커밋은 됐는데 응답을 못 받아 다시 실행된 경우: 이미 이 저장이 들어가 있다 */
+        if(u===ts&&u!==base) return 1;
+        if(!force){
+          if(u!==base) return 0;
+          const cn=JSON.parse(c.misugeum||'[]').length+JSON.parse(c.jigeum||'[]').length;
+          if(nn<cn-5&&!asked) return {cn:cn};
+        }else{
+          /* 복원·파일 덮어쓰기: 지금 덮어쓰는 바로 그 내용을 같은 트랜잭션에서 따로 보관한다. 보관이 안 되면 덮어쓰기도 되지 않는다 */
+          const ps=await tx.get(pre);
+          if(ps.exists){
+            /* 내 보관본이 이미 있다 = 이 복원은 서버에 들어갔고(응답만 못 받음) 그 뒤 남이 저장했다. 다시 덮지 않는다(남의 저장은 스냅샷으로 온다) */
+            if(ps.data().savedAt===ts) return 1;
+            throw new Error('pre-backup-exists');
+          }
+          tx.set(pre,{misugeum:c.misugeum||'[]',jigeum:c.jigeum||'[]',savedAt:ts,src:c.updatedAt||'',ledgerYear:_ly(c)});
+        }
+      }
+      /* merge: 장부 연도(ledgerYear) 같은 다른 칸은 그대로 둔다 */
+      tx.set(_DOC,{misugeum:mis,jigeum:jig,updatedAt:ts},{merge:true});
+      seen=u;
+      return 1;
+    });
+    if(r===1) break;
+    if(r===0){
       const cd=await window.loadFromCloud();
       if(cd&&window._applyCloud) window._applyCloud(cd);
       window.toast&&window.toast('다른 기기에서 먼저 수정돼 최신 내용으로 불러왔어요. 다시 입력해 주세요');
       _again=false; return;
     }
-    const cn=JSON.parse(c.misugeum||'[]').length+JSON.parse(c.jigeum||'[]').length;
-    const nn=data.misugeum.length+data.jigeum.length;
-    if(!window._force && nn<cn-5){
-      if(!confirm('항목이 '+cn+'개에서 '+nn+'개로 크게 줄어듭니다. 정말 저장할까요?\n(취소하면 최신 내용으로 되돌립니다)')){
-        const cd=await window.loadFromCloud(); if(cd&&window._applyCloud) window._applyCloud(cd); _again=false; return;
-      }
+    if(!confirm('항목이 '+r.cn+'개에서 '+nn+'개로 크게 줄어듭니다. 정말 저장할까요?\n(취소하면 최신 내용으로 되돌립니다)')){
+      const cd=await window.loadFromCloud(); if(cd&&window._applyCloud) window._applyCloud(cd); _again=false; return;
     }
-    await _dailyBackup(c);
+    asked=true;   /* 다시 트랜잭션으로 간다. 확인창을 기다리는 사이 서버가 바뀌었으면 거기서 걸린다 */
   }
-  const ts=new Date().toISOString();
-  /* merge: 장부 연도(ledgerYear) 같은 다른 칸은 그대로 둔다 */
-  await _DOC.set({misugeum:JSON.stringify(data.misugeum),jigeum:JSON.stringify(data.jigeum),updatedAt:ts},{merge:true});
-  _lastUpdatedAt=ts;
+  /* 저장됨. 이 저장이 덮어쓴 시각(base, seen)은 지나간 것으로 적는다.
+     저장을 시작한 뒤 스냅샷이 화면과 _lastUpdatedAt을 이미 옮겼으면(_seq가 달라짐: 이 저장이 되돌아왔거나 남의 저장) 그대로 둔다.
+     화면이 남의 내용으로 바뀌었는데 시각만 내 것으로 옮기면, 다음 저장이 그 화면으로 방금 저장을 덮어쓰게 된다 */
+  _drop(base); _drop(seen);
+  if(_seq===q) _setAt(ts);
+  if(force){ _forcing=false; window._undo=window._force?{misugeum:JSON.parse(mis),jigeum:JSON.parse(jig)}:null; }
 }
 window.saveToCloud=async function(){
   if(_saving){_again=true;return;}
   _saving=true;
   try{ do{ _again=false; await _doSave(); }while(_again); window._setDirty&&window._setDirty(false); }
-  catch(e){console.error('저장실패:',e); window.toast&&window.toast('저장 실패! 인터넷을 확인해 주세요'); if(_cloudReady&&window._setDirty) window._setDirty(true);}
-  finally{_saving=false; window._force=false;}
+  catch(e){console.error('저장실패:',e);
+    if(_forcing||window._force){
+      /* 복원·파일 덮어쓰기가 끝나지 못했다(직전 내용 보관 실패 포함). 화면을 복원 전으로 되돌려, 보관 없이 나중에 저장되는 일이 없게 한다.
+         복원 전에 저장 안 된 수정이 없었으면 서버에서 확실히 읽은 내용으로, 있었으면(keep) 그 수정이 남아 있는 복원 전 화면으로 되돌리고 '저장 안 됨' 표시를 남긴다 */
+      const keep=!_forcing||_dirty;
+      let cd=null; if(!keep){ try{cd=await window.loadFromCloud();}catch(e2){} }
+      if(!cd) cd=window._undo||null;
+      if(cd&&window._applyCloud) window._applyCloud(cd);
+      if(keep&&cd&&window._setDirty) window._setDirty(true);
+      window.toast&&window.toast('복원 실패! 현재 내용을 보관하지 못해 그대로 두었어요. 인터넷을 확인해 주세요');
+    }else{ window.toast&&window.toast('저장 실패! 인터넷을 확인해 주세요'); if(_cloudReady&&window._setDirty) window._setDirty(true); }
+  }
+  finally{_saving=false; _forcing=false; window._force=false; window._undo=null;}
 };
-/* 서버에서 직접 읽는다. 실패하면 예외(호출한 쪽에서 처리). 문서가 없으면 _new:true */
-window.loadFromCloud=async function(){const snap=await _DOC.get({source:'server'});if(snap.exists){const d=snap.data();_lastUpdatedAt=d.updatedAt||null;return _parseDoc(d);}_lastUpdatedAt=null;return{misugeum:[],jigeum:[],ledgerYear:BASE_YEAR,_new:true};};
+/* 서버에서 직접 읽는다. 실패하면 예외(호출한 쪽에서 처리). 문서가 없으면 _new:true
+   동기화(리스너)가 켜진 뒤에는 트랜잭션으로 읽고, 읽는 사이 스냅샷이 끼어들었으면 다시 읽는다(스냅샷으로 받은 더 새 내용을 옛 내용으로 덮지 않게) */
+window.loadFromCloud=async function(){
+  let d=null;
+  if(_unsub){ for(let i=0,q=-1;i<5&&q!==_seq;i++){ q=_seq; d=await _fresh(); } }
+  else{ const snap=await _DOC.get({source:'server'}); if(snap.exists) d=snap.data(); }
+  if(d){_setAt(d.updatedAt||null);return _parseDoc(d);}
+  _setAt(null);return{misugeum:[],jigeum:[],ledgerYear:BASE_YEAR,_new:true};
+};
 function autoSplitCompany(items){return items.map(it=>{if(!it||it.company)return it;const desc=(it.desc||'').trim();const p=desc.split(' ');const n=(p[0]==='주식회사'&&p.length>1)?2:1;return{...it,company:p.slice(0,n).join(' '),content:p.slice(n).join(' ')};});}
 window.saveSettleMetaCloud=async function(meta){try{await _COL.doc(_metaId).set({data:JSON.stringify(meta),updatedAt:new Date().toISOString()});}catch(e){console.error('settleMeta 저장실패:',e);}};
 window.loadSettleMetaCloud=async function(){try{const snap=await _COL.doc(_metaId).get();if(snap.exists){const d=snap.data();return JSON.parse(d.data||'{}');}}catch(e){console.error('settleMeta 로드실패:',e);}return null;};
-window.startSync=function(cb){if(_unsub){try{_unsub();}catch(e){}}_unsub=_DOC.onSnapshot((snap)=>{if(snap.exists){const d=snap.data();_lastUpdatedAt=d.updatedAt||null;cb(_parseDoc(d));}},(e)=>{console.error('동기화 오류:',e);});};
-window.stopSync=function(){if(_unsub){try{_unsub();}catch(e){}_unsub=null;}_cloudReady=false;_lastUpdatedAt=null;};
+window.startSync=function(cb){if(_unsub){try{_unsub();}catch(e){}}_unsub=_DOC.onSnapshot((snap)=>{if(snap.exists){const d=snap.data(),u=d.updatedAt||null;
+  /* 서버에서 이미 더 새 내용을 확인한 뒤에 늦게 온 옛 스냅샷은 버린다 */
+  if(_old.indexOf(u)>=0) return;
+  const p=_parseDoc(d);
+  /* 이미 받은 내용이 다시 온 것인데 화면에 저장 중이거나 저장 안 된 수정이 있으면, 그 수정을 덮지 않는다 */
+  if(u===_lastUpdatedAt){ if((_saving||_dirty)&&JSON.stringify([p.misugeum,p.jigeum])!==JSON.stringify([data.misugeum,data.jigeum])) return; }
+  /* 지금 저장 중인 내용이 응답보다 먼저 되돌아왔는데 그 뒤 화면에서 더 고쳤으면(_again), 옛 내용으로 화면을 덮지 않는다(시각은 응답이 오면 옮긴다) */
+  else if(u===_ownTs&&_saving&&_again) return;
+  /* 새 내용으로 화면이 바뀐다. 복원 전 화면(_undo)은 이제 옛것이므로 버린다 */
+  if(u!==_lastUpdatedAt){_lastUpdatedAt=u;_seq++;window._undo=null;}
+  cb(p);}},(e)=>{console.error('동기화 오류:',e);});};
+window.stopSync=function(){if(_unsub){try{_unsub();}catch(e){}_unsub=null;}_cloudReady=false;_lastUpdatedAt=null;_old=[];_ownTs=null;};
 /* ===== 새해 전환 =====
    - 지난해 장부 전체를 archive_연도 문서에 그대로 보관하고(영구), 현재 장부에는 미완료 항목만 남긴다.
    - 보관 문서가 이미 있으면 다시 옮기지 않는다 → 기기가 여러 대여도, 몇 번을 눌러도 한 번만 실행된다(트랜잭션). */
@@ -684,7 +767,7 @@ function resetCloud(){if(window.stopSync)window.stopSync();_dirty=false;_cloudEr
 window.addEventListener('online',()=>{if(!_cloudReady){if(typeof _appStarted!=='undefined'&&_appStarted)initCloud();}else if(_dirty)window.saveToCloud();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)return;const td=document.getElementById('todayDate');if(td)td.textContent=today();if(_cloudReady){if(_dirty)window.saveToCloud();checkYearRollover();}});
 function exportBackup(){const ARCHIVE_KEY='soogeum_archive';let archive=[];try{archive=JSON.parse(localStorage.getItem(ARCHIVE_KEY)||'[]');}catch(e){}const settleMeta=getSettleMeta();const backup={version:1,exportedAt:new Date().toISOString(),ledgerYear:LEDGER_YEAR,current:data,archive:archive,settleMeta:settleMeta};const json=JSON.stringify(backup,null,2);const encrypted=CryptoJS.AES.encrypt(json,'5143').toString();const encWrapper=JSON.stringify({encrypted:true,data:encrypted});const blob=new Blob([encWrapper],{type:'application/json'});const url=URL.createObjectURL(blob);const d=new Date();const fileName='수금대장_백업_'+d.getFullYear()+('0'+(d.getMonth()+1)).slice(-2)+('0'+d.getDate()).slice(-2)+'.json';const a=document.createElement('a');a.href=url;a.download=fileName;a.click();URL.revokeObjectURL(url);const dateStr=d.getFullYear()+'년 '+(d.getMonth()+1)+'월 '+d.getDate()+'일';const subject=encodeURIComponent('수금대장 백업 '+dateStr);const body=encodeURIComponent('수금대장 백업 파일입니다. ('+dateStr+')\n\n미수금 항목: '+(data.misugeum?data.misugeum.length:0)+'개\n지급금 항목: '+(data.jigeum?data.jigeum.length:0)+'개\n\n※ 방금 저장된 백업 파일('+fileName+')을 이 메일에 첨부해서 보내주세요.\n(파일은 다운로드 폴더에 저장됐어요)');const mailLink='mailto:mohoro@naver.com?subject='+subject+'&body='+body;setTimeout(()=>{window.location.href=mailLink;},500);toast('백업 저장 + 메일 앱 열렸어요!');}
-function importBackup(event){const file=event.target.files[0];if(!file)return;if(!canEdit()){event.target.value='';return;}if(!confirm('현재 데이터를 백업 파일로 덮어씁니다. 계속할까요?')){event.target.value='';return;}const reader=new FileReader();reader.onload=function(e){try{let parsed=JSON.parse(e.target.result);if(parsed.encrypted){const pw=prompt('백업 파일 비밀번호를 입력하세요:');if(!pw)return;try{const bytes=CryptoJS.AES.decrypt(parsed.data,pw);const decrypted=bytes.toString(CryptoJS.enc.Utf8);if(!decrypted){toast('비밀번호가 틀렸어요');return;}parsed=JSON.parse(decrypted);}catch(err){toast('비밀번호가 틀렸어요');return;}}const backup=parsed;if(!backup.current||!Array.isArray(backup.current.misugeum)||!Array.isArray(backup.current.jigeum)){toast('올바른 백업 파일이 아니에요');return;}const by=Number(backup.ledgerYear)||BASE_YEAR;if(by!==LEDGER_YEAR){alert(by+'년 장부의 백업 파일이라 '+LEDGER_YEAR+'년 장부에는 바로 복원할 수 없어요.\n지난 장부는 ⋯ 메뉴의 "지난 장부 보기"에서 볼 수 있어요.');return;}if(!canEdit())return;data={misugeum:backup.current.misugeum,jigeum:backup.current.jigeum};if(backup.archive){localStorage.setItem('soogeum_archive',JSON.stringify(backup.archive));}if(backup.settleMeta){localStorage.setItem(SETTLE_KEY,JSON.stringify(backup.settleMeta));}window._force=true;save();render();toast('복원 완료!');}catch(err){toast('파일을 읽을 수 없어요');}event.target.value='';};reader.readAsText(file);}
+function importBackup(event){const file=event.target.files[0];if(!file)return;if(!canEdit()){event.target.value='';return;}if(!confirm('현재 데이터를 백업 파일로 덮어씁니다. 계속할까요?\n(현재 내용은 자동백업 목록에 \'복원 직전\'으로 따로 보관됩니다)')){event.target.value='';return;}const reader=new FileReader();reader.onload=function(e){try{let parsed=JSON.parse(e.target.result);if(parsed.encrypted){const pw=prompt('백업 파일 비밀번호를 입력하세요:');if(!pw)return;try{const bytes=CryptoJS.AES.decrypt(parsed.data,pw);const decrypted=bytes.toString(CryptoJS.enc.Utf8);if(!decrypted){toast('비밀번호가 틀렸어요');return;}parsed=JSON.parse(decrypted);}catch(err){toast('비밀번호가 틀렸어요');return;}}const backup=parsed;if(!backup.current||!Array.isArray(backup.current.misugeum)||!Array.isArray(backup.current.jigeum)){toast('올바른 백업 파일이 아니에요');return;}const by=Number(backup.ledgerYear)||BASE_YEAR;if(by!==LEDGER_YEAR){alert(by+'년 장부의 백업 파일이라 '+LEDGER_YEAR+'년 장부에는 바로 복원할 수 없어요.\n지난 장부는 ⋯ 메뉴의 "지난 장부 보기"에서 볼 수 있어요.');return;}if(!canEdit())return;window._undo=window._undo||data;data={misugeum:backup.current.misugeum,jigeum:backup.current.jigeum};if(backup.archive){localStorage.setItem('soogeum_archive',JSON.stringify(backup.archive));}if(backup.settleMeta){localStorage.setItem(SETTLE_KEY,JSON.stringify(backup.settleMeta));}window._force=true;save();render();toast('복원 완료!');}catch(err){toast('파일을 읽을 수 없어요');}event.target.value='';};reader.readAsText(file);}
 /* ===== 새해 전환 =====
    이 기기 시계와 서버 시계가 모두 새해일 때만 묻고, 실제 전환은 클라우드에서 한 번만 일어난다(다른 기기가 먼저 했으면 그 결과를 그대로 받는다).
    완료 항목은 지난해 보관 장부에만 남고, 미완료(분할 잔여 포함) 항목은 연도 표시를 달고 새 장부로 넘어온다. */
@@ -753,8 +836,8 @@ function toggleInput(on){const a=document.querySelector('.input-area');a.classLi
 function pendingOf(it){if(it.done)return 0;if(it.isSplit&&it.splits&&it.splits.length>0){const paid=it.splits.filter(sp=>sp.done===true).reduce((a,sp)=>a+Number(sp.amt),0);return Math.max(0,Number(it.amt)-paid);}return Number(it.amt);}
 function showSheet(title,html){let m=document.getElementById('sheetModal');if(!m){m=document.createElement('div');m.id='sheetModal';m.className='modal-overlay';document.body.appendChild(m);}m.classList.remove('hidden');m.innerHTML='<div class="modal"><button class="back-btn" onclick="document.getElementById(\'sheetModal\').classList.add(\'hidden\')">← 닫기</button><div style="font-size:16px;font-weight:700;margin:8px 0 12px">'+title+'</div>'+html+'</div>';}
 function openCompanies(){const map={};data[tab].forEach(it=>{const p=pendingOf(it);if(p<=0)return;const k=it.company||'(업체명 없음)';if(!map[k])map[k]={amt:0,n:0};map[k].amt+=p;map[k].n++;});const arr=Object.entries(map).sort((a,b)=>b[1].amt-a[1].amt);const total=arr.reduce((s,[,v])=>s+v.amt,0);showSheet((tab==='misugeum'?'미수금':'지급금')+' 거래처별 미완료 ('+arr.length+'곳)','<div class="co-row" style="font-weight:700"><span>합계</span><span>'+total.toLocaleString('ko-KR')+'원</span></div>'+(arr.length?arr.map(([k,v])=>'<div class="co-row"><span style="min-width:0;overflow-wrap:anywhere">'+k+' <small style="color:#999">'+v.n+'건</small></span><b style="white-space:nowrap">'+v.amt.toLocaleString('ko-KR')+'원</b></div>').join(''):'<div class="empty">미완료 항목이 없습니다</div>'));}
-async function openBackups(){showSheet('자동백업 목록','<div class="empty">불러오는 중...</div>');try{const list=await window.listBackups();window._bk=list;showSheet('자동백업 목록 (최근 14일)',list.length?list.map((b,i)=>'<div class="co-row"><span>'+b.date.slice(0,4)+'-'+b.date.slice(4,6)+'-'+b.date.slice(6)+' <small style="color:#999">미수금 '+b.mis.length+' · 지급금 '+b.jig.length+'</small></span><button class="menu-it" style="width:auto;border:1px solid #ddd;border-radius:8px;padding:6px 12px" onclick="restoreBackup('+i+')">복원</button></div>').join('')+'<div style="font-size:11px;color:#999;margin-top:10px">백업은 하루 첫 저장 직전 상태입니다. 복원 직전 상태도 오늘 백업에 보관됩니다.</div>':'<div class="empty">아직 자동백업이 없어요. 오늘 첫 저장 때 만들어집니다.</div>');}catch(e){showSheet('자동백업 목록','<div class="empty">불러오지 못했어요</div>');}}
-function restoreBackup(i){if(!canEdit())return;const b=window._bk[i];if(!b)return;if((b.ledgerYear||BASE_YEAR)!==LEDGER_YEAR){alert((b.ledgerYear||BASE_YEAR)+'년 장부의 백업이라 '+LEDGER_YEAR+'년 장부에는 바로 되돌릴 수 없어요.\n지난 장부는 ⋯ 메뉴의 "지난 장부 보기"에서 볼 수 있어요.');return;}if(!confirm(b.date+' 백업으로 되돌릴까요?\n현재 내용은 오늘 백업에 보관되고 이 백업으로 교체됩니다.'))return;window._force=true;data={misugeum:autoSplitCompany(b.mis),jigeum:autoSplitCompany(b.jig)};save();render();document.getElementById('sheetModal').classList.add('hidden');toast('복원했어요');}
+async function openBackups(){showSheet('자동백업 목록','<div class="empty">불러오는 중...</div>');try{const list=await window.listBackups();window._bk=list;showSheet('자동백업 목록 (최근 14일)',list.length?list.map((b,i)=>'<div class="co-row"><span>'+b.date.slice(0,4)+'-'+b.date.slice(4,6)+'-'+b.date.slice(6)+(b.pre?' <b>복원 직전 '+b.pre+'</b>':'')+' <small style="color:#999">미수금 '+b.mis.length+' · 지급금 '+b.jig.length+'</small></span><button class="menu-it" style="width:auto;border:1px solid #ddd;border-radius:8px;padding:6px 12px" onclick="restoreBackup('+i+')">복원</button></div>').join('')+'<div style="font-size:11px;color:#999;margin-top:10px">백업은 하루 첫 저장 직전 상태입니다. 복원·파일 덮어쓰기 직전 상태는 \'복원 직전\' 줄로 따로 보관됩니다.</div>':'<div class="empty">아직 자동백업이 없어요. 오늘 첫 저장 때 만들어집니다.</div>');}catch(e){showSheet('자동백업 목록','<div class="empty">불러오지 못했어요</div>');}}
+function restoreBackup(i){if(!canEdit())return;const b=window._bk[i];if(!b)return;if((b.ledgerYear||BASE_YEAR)!==LEDGER_YEAR){alert((b.ledgerYear||BASE_YEAR)+'년 장부의 백업이라 '+LEDGER_YEAR+'년 장부에는 바로 되돌릴 수 없어요.\n지난 장부는 ⋯ 메뉴의 "지난 장부 보기"에서 볼 수 있어요.');return;}if(!confirm(b.date+(b.pre?' '+b.pre+' 복원 직전':'')+' 백업으로 되돌릴까요?\n현재 내용은 \'복원 직전\' 백업으로 따로 보관한 뒤 이 백업으로 교체됩니다.'))return;window._undo=window._undo||data;window._force=true;data={misugeum:autoSplitCompany(b.mis),jigeum:autoSplitCompany(b.jig)};save();render();document.getElementById('sheetModal').classList.add('hidden');toast('복원했어요');}
 function addItem(){if(!canEdit())return;const desc=document.getElementById('inpDesc').value.trim();const amt=document.getElementById('inpAmt').value.replace(/,/g,'').trim();const date=document.getElementById('inpDate').value.trim();if(!desc||!amt){toast('내용과 금액을 입력해주세요');return;}const company=document.getElementById('inpCompany').value.trim();data[tab].unshift({desc:company?company+' '+desc:desc,company,content:desc,amt:Number(amt),date,done:false,tax:taxState,isSplit:splitMode,splits:[],id:Date.now(),y:inferYear(date)});save();render();document.getElementById('inpCompany').value='';document.getElementById('inpDesc').value='';document.getElementById('inpAmt').value='';document.getElementById('inpAmt').dataset.raw='';setTodayDate();toast('추가됐어요!');toggleInput(false);}
 let taxState='pending';let taxSelected=false;
 const taxBtnMap={issued:{cls:'issued',lbl:'계산서발행'},pending:{cls:'pending',lbl:'계산서미발행'},none:{cls:'none',lbl:'계산서없음'}};
