@@ -1023,5 +1023,22 @@ function initAuth(){
 }
 initAuth();
 </script>
+<!-- 최신판 확인: 앱을 다시 열 때 서버가 더 새것이면 갱신. 손댄 화면은 자동으로 바꾸지 않고 안내 줄만 띄움 -->
+<script>(function(){
+var KEY='app-upd-tried:'+location.pathname,last=0,touched=false,mine=Date.parse(document.lastModified)||0,T0=Date.now();
+if(!/^https?:$/.test(location.protocol)||!mine||T0-mine<5000)return;
+['input','change','click'].forEach(function(t){document.addEventListener(t,function(e){if(e.isTrusted&&!(e.target&&e.target.closest&&e.target.closest('#app-upd-bar')))touched=true},true)});
+function tried(v){try{if(v!==undefined)sessionStorage.setItem(KEY,v);return sessionStorage.getItem(KEY)}catch(e){return null}}
+function go(v){tried(String(v));location.reload()}
+function bar(v){if(document.getElementById('app-upd-bar'))return;var b=document.createElement('div');b.id='app-upd-bar';b.className='no-print';
+b.style.cssText='position:fixed;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);z-index:2147483000;max-width:460px;margin:auto;display:flex;align-items:center;gap:8px;padding:10px 10px 10px 16px;border-radius:14px;background:#0b2a63;color:#fff;font-size:14px;font-weight:700;box-shadow:0 6px 24px rgba(0,0,0,.3)';
+var s=document.createElement('span');s.style.flex='1';s.textContent='새 화면이 나왔습니다. 쓰던 내용을 저장한 뒤 눌러 주세요.';b.appendChild(s);
+[['새로 열기',function(){go(v)}],['나중에',function(){b.remove()}]].forEach(function(x,i){var k=document.createElement('button');k.type='button';k.textContent=x[0];k.style.cssText='flex:none;height:38px;padding:0 12px;border:0;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer;'+(i?'background:transparent;color:#cfdcf5':'background:#fff;color:#0b2a63');k.onclick=x[1];b.appendChild(k)});
+document.body.appendChild(b)}
+function check(){if(document.hidden||Date.now()-last<60000)return;last=Date.now();
+fetch(location.pathname+'?upd='+Date.now(),{method:'HEAD',cache:'no-store'}).then(function(r){if(!r.ok)return;var v=Date.parse(r.headers.get('last-modified'));if(!v||v<=mine+1000||tried()===String(v))return;touched?bar(v):go(v)}).catch(function(){})}
+document.addEventListener('visibilitychange',check);window.addEventListener('pageshow',check);
+})();</script>
+<style>@media print{#app-upd-bar{display:none!important}}</style>
 </body>
 </html>
