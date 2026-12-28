@@ -77,6 +77,50 @@ def load_existing_order_nos(doc_ref):
     return existing, misugeum
 
 
+_MARKET_KEYS = {"네이버": "네이버|스마트스토어|스스", "쿠팡": "쿠팡", "지마켓": "지마켓|g마켓", "옥션": "옥션", "번개장터": "번개"}
+
+
+def _day_no(md, year):
+    try:
+        m, d = str(md or "").split("/")[:2]
+        return datetime.date(int(year), int(m), int(d)).toordinal()
+    except (ValueError, TypeError):
+        return None
+
+
+def find_manual_dup(entry, items, base_year):
+    """손으로 적은 항목(주문번호 없음)과 같은 거래인지 본다.
+    ("same", 항목)=같은 거래, ("hold", 항목)=의심(넣지 않고 알림), None=새 거래.
+    같은 규칙: settle-extra/dup.mjs, 앱 index.html findManualDup, 파이썬 두 곳. 네 곳을 같이 고친다."""
+    import re as _re
+    company = str(entry.get("company") or "")
+    found = _re.match(r"\[(.+?)\]\s*(.*)", company)
+    market, name = (found.group(1), found.group(2)) if found else ("", "")
+    name = _re.sub(r"[\s*]", "", name)
+    no, amt = str(entry.get("naverOrderNo") or ""), round(float(entry.get("amt") or 0))
+    day, hold = _day_no(entry.get("date"), entry.get("y") or base_year), None
+    for it in items:
+        if not isinstance(it, dict) or it.get("naverOrderNo"):
+            continue
+        txt = " ".join(str(it.get(k) or "") for k in ("company", "content", "desc"))
+        if len(no) >= 6 and no in txt:
+            return "same", it
+        try:
+            a = float(it.get("amt") or 0)
+        except (ValueError, TypeError):
+            continue
+        d2 = _day_no(it.get("date"), it.get("y") or base_year)
+        if day is None or d2 is None or abs(day - d2) > 45:
+            continue
+        mk = market in _MARKET_KEYS and _re.search(_MARKET_KEYS[market], txt, _re.I)
+        if mk and a == amt:
+            return "same", it
+        near = a * 0.8 <= amt <= a
+        if hold is None and (a == amt or (near and (mk or (len(name) >= 2 and name in _re.sub(r"\s", "", txt))))):
+            hold = ("hold", it)
+    return hold
+
+
 def push_new_entries(doc_ref, misugeum, new_entries):
     if not new_entries:
         return 0
@@ -88,6 +132,21 @@ def push_new_entries(doc_ref, misugeum, new_entries):
         new_entries = [e for e in new_entries if str(e.get("naverOrderNo")) not in have]
         if not new_entries:
             return 0
+    # 손으로 적은 항목과 같은 거래면 새로 넣지 않고 주문번호만 연결, 의심되면 넣지 않는다.
+    fresh, linked = [], 0
+    for e in new_entries:
+        dup = find_manual_dup(e, misugeum, datetime.date.today().year)
+        if dup is None:
+            fresh.append(e)
+        elif dup[0] == "same":
+            dup[1]["naverOrderNo"] = str(e.get("naverOrderNo"))
+            linked += 1
+            print(f"[중복] 이미 적힌 항목이라 주문번호만 연결: {e.get('date')} {e.get('amt')}원")
+        else:
+            print(f"[보류] 비슷한 항목이 있어 넣지 않음: {e.get('date')} {e.get('amt')}원")
+    new_entries = fresh
+    if not new_entries and not linked:
+        return 0
     combined = new_entries + misugeum  # 최신 항목을 앞에 (unshift와 동일한 순서)
     doc_ref.set({
         "misugeum": json.dumps(combined, ensure_ascii=False),
@@ -301,8 +360,8 @@ def main():
 
     all_new = coupang_entries + naver_entries
     if all_new:
-        push_new_entries(doc_ref, misugeum, all_new)
-        print(f"\nFirestore에 {len(all_new)}건 반영 완료!")
+        added = push_new_entries(doc_ref, misugeum, all_new)
+        print(f"\nFirestore에 {added}건 반영 완료!")
     else:
         print("\n새로 추가할 항목이 없습니다.")
 
